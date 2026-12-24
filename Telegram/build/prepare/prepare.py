@@ -2002,7 +2002,9 @@ win_mac:
 
 tinyasrRevision = 'e034289132667fa8e87dd8d474a4dc59d447b2dc'
 tinylidRevision = 'dc720ee2289ff0cbf5959a888294be1b928ac072'
+# Re-fetch both crates once because the old CI prune stripped their sources.
 stage('tinyasr', """
+version: 2
     git init tinyasr
     cd tinyasr
     git remote add origin https://github.com/dkaraush/tinyasr.git
@@ -2012,6 +2014,7 @@ stage('tinyasr', """
 """)
 
 stage('tinylid', """
+version: 2
     git init tinylid
     cd tinylid
     git remote add origin https://github.com/dkaraush/tinylid.git
@@ -2054,6 +2057,7 @@ stage('tmarkdown', """
 # revisions ride in the version for that, and the counter in front of them
 # flushes a cache whose generated source the CI prune had already deleted.
 # The wallet-engine patch rewrites those sources, so it is a dependency here.
+# Its lock file is reused because it pins a serde version yanked since.
 stage('tdesktop_rust', """
 version: 3.""" + tlottieRevision + '.' + walletEngineRevision + '.' + tinyasrRevision + '.' + tinylidRevision + '.' + tmathRevision + '.' + tmarkdownRevision + """
 depends:patches/wallet-engine.patch
@@ -2083,6 +2087,7 @@ win:
     echo pub use ::tmath_c;>> src\\lib.rs
     echo pub use ::tmarkdown_c;>> src\\lib.rs
     cargo add --path ..\\tlottie --features c-api
+    copy /Y ..\\wallet-engine\\Cargo.lock .
     cargo add --path ..\\wallet-engine
     cargo add --path ..\\tinyasr --features c-api
     cargo add --path ..\\tinylid --features c-api
