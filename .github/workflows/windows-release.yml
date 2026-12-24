@@ -1,0 +1,160 @@
+name: Windows release
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore: ['docs/**', '**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A running build finishes; of the pushes made meanwhile only the newest is built.
+concurrency:
+  group: windows-release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          # The _Instances registry is how vswhere finds Visual Studio.
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries\win64
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+
+      - name: Clone
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          path: TBuild\tdesktop
+
+      - name: Set up
+        shell: bash
+        run: |
+          cd "$TBUILD/tdesktop"
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CI"
+          hash="$(cat Telegram/build/prepare/prepare.py cmake/external/angle/qt.cmake | sha256sum | cut -c1-16)"
+          echo "CACHE_KEY=win64-libs-$hash" >> "$GITHUB_ENV"
+
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Restore libraries
+        id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.TBUILD }}\Libraries\win64
+          key: ${{ env.CACHE_KEY }}-done
+          restore-keys: |
+            ${{ env.CACHE_KEY }}-partial-
+            win64-libs-
+
+      - name: Build libraries
+        id: libs
+        timeout-minutes: 300
+        env:
+          CARGO_INCREMENTAL: 0
+          SKIP_DUMPSYMS: 1
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" silent
+
+      # WHY: qt6_windows7 is not in the upstream list, but prepare.py hashes
+      # its patches on every run and aborts when they are missing.
+      - name: Prune libraries
+        if: ${{ !cancelled() && steps.libs.outcome != 'skipped' }}
+        shell: bash
+        run: bash "$TBUILD/tdesktop/Telegram/build/prune_libraries.sh" "$TBUILD/Libraries/win64" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/qt6_windows7/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      - name: Save libraries
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.TBUILD }}\Libraries\win64
+          key: ${{ env.CACHE_KEY }}-done
+
+      - name: Save unfinished libraries for a re-run
+        if: ${{ failure() && steps.libs.outcome == 'failure' }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.TBUILD }}\Libraries\win64
+          key: ${{ env.CACHE_KEY }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Build AyuGram
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x64 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          cd /d "%TBUILD%\tdesktop\Telegram"
+          call configure.bat ^
+          -G "Ninja Multi-Config" ^
+          -D TDESKTOP_API_ID=2040 ^
+          -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 ^
+          -D CMAKE_CONFIGURATION_TYPES=Release ^
+          -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+          -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+          -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON || exit /b 1
+          cmake --build ..\out --config Release --target Telegram --parallel 4
+
+      - name: Collect files
+        shell: bash
+        run: |
+          mkdir AyuGram
+          cp -r "$TBUILD/tdesktop/out/Release/AyuGram.exe" "$TBUILD/tdesktop/out/Release/modules" AyuGram/
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AyuGram
+          path: AyuGram
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: AyuGram
+          path: AyuGram
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd AyuGram && zip -9 -r ../AyuGram.zip .)
+          version="$(awk '$1 == "AppVersionStr" { print $2 }' Telegram/build/version)"
+          tag="v$version-build.$GITHUB_RUN_NUMBER"
+          git log -1 --format='Built from %H on '"$GITHUB_REF_NAME"'.%n%n%B' > notes.md
+          gh release create "$tag" AyuGram.zip --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md
